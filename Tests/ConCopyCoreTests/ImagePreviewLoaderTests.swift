@@ -23,7 +23,8 @@ final class ImagePreviewLoaderTests: XCTestCase {
             return data
         }
         XCTAssertEqual(result?.resolution, "2 × 3")
-        XCTAssertEqual(result?.image.representations.first?.pixelsWide, 2)
+        XCTAssertEqual(result?.image.width, 2)
+        XCTAssertEqual(result?.image.height, 3)
     }
 
     func testEmptyAndUndecodableRepresentationsDoNotHideValidImage() throws {

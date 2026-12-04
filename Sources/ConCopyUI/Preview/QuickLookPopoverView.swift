@@ -335,7 +335,7 @@ public struct QuickLookPopoverView: View {
                 }
                 await MainActor.run {
                     guard self.imageLoadID == loadID else { return }
-                    self.previewImage = result?.image
+                    self.previewImage = result.map { NSImage(cgImage: $0.image, size: $0.size) }
                     self.imageSizeKB = result?.formattedSize ?? ""
                     self.imageResolution = result?.resolution ?? ""
                     self.imageLoadError = result == nil ? "Image preview unavailable" : nil

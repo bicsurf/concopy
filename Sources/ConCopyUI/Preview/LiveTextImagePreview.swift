@@ -1,7 +1,8 @@
 import AppKit
 import ConCopyCore
 import SwiftUI
-import VisionKit
+// Older SDKs do not annotate the analysis returned by VisionKit as Sendable.
+@preconcurrency import VisionKit
 
 @MainActor
 final class PreviewInteraction {
