@@ -7,10 +7,10 @@ public struct RGBAColor: Sendable, Equatable {
     public let alpha: Double
 
     public init(red: Double, green: Double, blue: Double, alpha: Double = 1.0) {
-        self.red = min(max(red, 0.0), 1.0)
-        self.green = min(max(green, 0.0), 1.0)
-        self.blue = min(max(blue, 0.0), 1.0)
-        self.alpha = min(max(alpha, 0.0), 1.0)
+        self.red = red.isFinite ? min(max(red, 0.0), 1.0) : 0.0
+        self.green = green.isFinite ? min(max(green, 0.0), 1.0) : 0.0
+        self.blue = blue.isFinite ? min(max(blue, 0.0), 1.0) : 0.0
+        self.alpha = alpha.isFinite ? min(max(alpha, 0.0), 1.0) : 1.0
     }
 
     public var hexString: String {
@@ -180,6 +180,7 @@ public struct ColorParser: Sendable {
         guard parts.count == 3 || parts.count == 4 else { return nil }
 
         guard let h = Double(parts[0].replacingOccurrences(of: "deg", with: "")),
+              h.isFinite,
               let sStr = parsePercent(parts[1]),
               let lStr = parsePercent(parts[2]) else {
             return nil
@@ -200,28 +201,28 @@ public struct ColorParser: Sendable {
 
     private static func parseComponent(_ str: String, maxValue: Double) -> Double? {
         if str.hasSuffix("%") {
-            guard let val = Double(str.dropLast()) else { return nil }
+            guard let val = Double(str.dropLast()), val.isFinite else { return nil }
             return Swift.min(Swift.max(val / 100.0, 0.0), 1.0)
         }
-        guard let val = Double(str) else { return nil }
+        guard let val = Double(str), val.isFinite else { return nil }
         return Swift.min(Swift.max(val / maxValue, 0.0), 1.0)
     }
 
     private static func parsePercent(_ str: String) -> Double? {
         if str.hasSuffix("%") {
-            guard let val = Double(str.dropLast()) else { return nil }
+            guard let val = Double(str.dropLast()), val.isFinite else { return nil }
             return Swift.min(Swift.max(val / 100.0, 0.0), 1.0)
         }
-        guard let val = Double(str) else { return nil }
+        guard let val = Double(str), val.isFinite else { return nil }
         return Swift.min(Swift.max(val > 1.0 ? val / 100.0 : val, 0.0), 1.0)
     }
 
     private static func parseAlpha(_ str: String) -> Double? {
         if str.hasSuffix("%") {
-            guard let val = Double(str.dropLast()) else { return nil }
+            guard let val = Double(str.dropLast()), val.isFinite else { return nil }
             return Swift.min(Swift.max(val / 100.0, 0.0), 1.0)
         }
-        guard let val = Double(str) else { return nil }
+        guard let val = Double(str), val.isFinite else { return nil }
         return Swift.min(Swift.max(val, 0.0), 1.0)
     }
 

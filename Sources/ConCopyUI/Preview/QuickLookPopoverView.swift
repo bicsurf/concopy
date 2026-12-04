@@ -11,7 +11,9 @@ public struct QuickLookPopoverView: View {
 
     @State private var fileURLs: [URL] = []
     @State private var fileExists = false
-    @State private var imageData: Data?
+    @State private var previewImage: NSImage?
+    @State private var imageLoadID = UUID()
+    @State private var interaction = PreviewInteraction()
     @State private var imageResolution: String = ""
     @State private var imageSizeKB: String = ""
     @State private var zoomScale: CGFloat = 1.0
@@ -31,7 +33,7 @@ public struct QuickLookPopoverView: View {
         self.onPrevious = onPrevious
         self.onNext = onNext
         self.onClose = onClose
-        self._imageData = State(initialValue: nil)
+        self._previewImage = State(initialValue: nil)
         self._imageResolution = State(initialValue: "")
         self._imageSizeKB = State(initialValue: "")
         self._zoomScale = State(initialValue: 1.0)
@@ -70,38 +72,44 @@ public struct QuickLookPopoverView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(minWidth: 420, idealWidth: 480, maxWidth: 640, minHeight: 320, idealHeight: 400, maxHeight: 560)
+        .frame(
+            minWidth: clip.primaryType == .image ? 640 : 420,
+            idealWidth: clip.primaryType == .image ? 900 : 480,
+            maxWidth: clip.primaryType == .image ? 1200 : 640,
+            minHeight: clip.primaryType == .image ? 480 : 320,
+            idealHeight: clip.primaryType == .image ? 680 : 400,
+            maxHeight: clip.primaryType == .image ? 900 : 560
+        )
         .background(Color(nsColor: .windowBackgroundColor))
+        .background(PreviewWindowReader(interaction: interaction))
         .onAppear {
             loadImageDataIfNeeded()
             loadFileURLsIfNeeded()
             eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                // Up arrow (126): previous clip
-                if event.keyCode == 126 {
-                    onPrevious?()
+                guard let window = interaction.view?.window, event.window === window else { return event }
+                let textSelection = (window.firstResponder as? NSText)?.selectedRange.length ?? 0 > 0
+                if event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command,
+                   event.keyCode == 8, !textSelection, interaction.copySelection() {
                     return nil
                 }
-                // Down arrow (125): next clip
-                if event.keyCode == 125 {
-                    onNext?()
-                    return nil
-                }
-                // Right arrow (124) or Escape (53): close QuickLook
-                if event.keyCode == 124 || event.keyCode == 53 {
-                    onClose()
-                    return nil
+                switch PreviewInteraction.navigationKey(event, selecting: interaction.hasSelection || textSelection) {
+                case 126: onPrevious?(); return nil
+                case 125: onNext?(); return nil
+                case 124, 53: onClose(); return nil
+                default: break
                 }
                 return event
             }
         }
         .onDisappear {
+            imageLoadID = UUID()
             if let monitor = eventMonitor {
                 NSEvent.removeMonitor(monitor)
                 eventMonitor = nil
             }
         }
         .onChange(of: clip.id) { _, _ in
-            imageData = nil
+            previewImage = nil
             imageLoadError = nil
             imageResolution = ""
             imageSizeKB = ""
@@ -158,14 +166,10 @@ public struct QuickLookPopoverView: View {
     // MARK: - Image Preview
     private var imagePreviewView: some View {
         VStack(spacing: 0) {
-            ScrollView([.horizontal, .vertical]) {
-                if let data = imageData, let nsImage = NSImage(data: data) {
-                    Image(nsImage: nsImage)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .scaleEffect(zoomScale)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .padding(12)
+            Group {
+                if let image = previewImage {
+                    LiveTextImagePreview(image: image, zoom: zoomScale, interaction: interaction)
+                        .id(clip.id)
                 } else if let error = imageLoadError {
                     VStack(spacing: 8) {
                         Image(systemName: "photo.badge.exclamationmark")
@@ -191,10 +195,7 @@ public struct QuickLookPopoverView: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                         Button(isCopiedText ? "Copied! ✓" : "Copy Text") {
-                            let pb = NSPasteboard.general
-                            pb.clearContents()
-                            pb.setString("1", forType: PasteInjector.internalPasteMarker)
-                            pb.setString(recognized, forType: .string)
+                            PreviewInteraction.copy(recognized, to: .general)
                             isCopiedText = true
                             Task { @MainActor in
                                 try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -324,33 +325,25 @@ public struct QuickLookPopoverView: View {
 
     private func loadImageDataIfNeeded() {
         guard clip.primaryType == .image else { return }
+        let loadID = UUID()
+        imageLoadID = loadID
         Task.detached(priority: .userInitiated) {
             do {
                 let payloads = try databaseManager.fetchPayloads(forClipId: clip.id)
-                if let payload = payloads.first(where: { $0.utiType == "public.png" || $0.utiType == "public.tiff" }) {
-                    let data = try databaseManager.loadPayloadData(for: payload)
-                    let (sizeStr, resStr): (String, String) = autoreleasepool {
-                        let kb = Double(data.count) / 1024.0
-                        let formattedSize = String(format: "%.1f KB", kb)
-                        let formattedRes: String
-                        if let rep = NSBitmapImageRep(data: data) {
-                            formattedRes = "\(rep.pixelsWide) × \(rep.pixelsHigh)"
-                        } else {
-                            formattedRes = ""
-                        }
-                        return (formattedSize, formattedRes)
-                    }
-
-                    await MainActor.run {
-                        self.imageData = data
-                        self.imageSizeKB = sizeStr
-                        self.imageResolution = resStr
-                        self.imageLoadError = nil
-                    }
+                let result = ImagePreviewLoader.load(payloads: payloads) {
+                    try databaseManager.loadPayloadData(for: $0)
+                }
+                await MainActor.run {
+                    guard self.imageLoadID == loadID else { return }
+                    self.previewImage = result?.image
+                    self.imageSizeKB = result?.formattedSize ?? ""
+                    self.imageResolution = result?.resolution ?? ""
+                    self.imageLoadError = result == nil ? "Image preview unavailable" : nil
                 }
             } catch {
                 ConCopyLogger.storage.error("Failed to load preview image: \(error.localizedDescription, privacy: .private)")
                 await MainActor.run {
+                    guard self.imageLoadID == loadID else { return }
                     self.imageLoadError = "Image preview unavailable"
                 }
             }

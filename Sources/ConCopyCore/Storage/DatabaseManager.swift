@@ -789,9 +789,7 @@ public final class DatabaseManager: Sendable {
             if markFavorite && listId != nil {
                 clip.isFavorite = true
             }
-            if !clip.isFavorite {
-                clip.updatedAt = Date()
-            }
+            // List membership must not change the clip's recency or position.
             try clip.update(db)
             return clip
         }

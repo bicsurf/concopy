@@ -47,6 +47,15 @@ public final class PasteQueueManager: ObservableObject {
         return addedCount
     }
 
+    public var next: ClipRecord? {
+        pasteQueueOrder == .fifo ? pasteQueue.first : pasteQueue.last
+    }
+
+    public func remove(id: UUID) {
+        pasteQueue.removeAll { $0.id == id }
+        isPasteQueueActive = !pasteQueue.isEmpty
+    }
+
     public func dequeue() -> ClipRecord? {
         guard !pasteQueue.isEmpty else { return nil }
         let clip: ClipRecord

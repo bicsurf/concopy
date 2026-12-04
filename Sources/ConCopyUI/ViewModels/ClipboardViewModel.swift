@@ -8,7 +8,9 @@ import UniformTypeIdentifiers
 
 @MainActor
 public final class ClipboardViewModel: ObservableObject {
-    @Published public var clips: [ClipRecord] = []
+    @Published public var clips: [ClipRecord] = [] {
+        didSet { thumbnailCache.retainImages(for: Set(clips.map(\.id))) }
+    }
     @Published public private(set) var hasMoreClips = false
     @Published public private(set) var isLoadingClips = false
     @Published public var cloudSyncStatus: CloudSyncStatus = .idle
@@ -28,6 +30,7 @@ public final class ClipboardViewModel: ObservableObject {
         let extendSelection: Bool
     }
     private var pendingSelectionMoves: [SelectionMove] = []
+    private var pendingMoveToList = false
     private var listLoadTask: Task<Void, Never>?
     private var snippetLoadTask: Task<Void, Never>?
     private var pendingActions: [UUID: Task<Void, Never>] = [:]
@@ -54,6 +57,9 @@ public final class ClipboardViewModel: ObservableObject {
     }
     @Published public var searchQuery: String = "" {
         didSet {
+            // Focus restoration can write the same TextField value after a sheet closes.
+            // Keep the loaded pages and selection intact unless the query changes.
+            guard searchQuery != oldValue else { return }
             searchCoordinator.searchQuery = searchQuery
             if isSnippetsOnly {
                 if selectedSnippetIndex >= filteredSnippets.count {
@@ -121,7 +127,15 @@ public final class ClipboardViewModel: ObservableObject {
     private var lastTopClipUpdatedAt: Date? = nil
     @Published public var batchSeparator: BatchPasteSeparator = .newline
     @Published public var isSearchFocused: Bool = false
-    @Published public var isQuickLookVisible: Bool = false
+    @Published public private(set) var quickLookClip: ClipRecord?
+    @Published public var scrollTargetSelectionTrigger: UUID?
+    @Published public var isQuickLookVisible: Bool = false {
+        didSet {
+            if isQuickLookVisible && !oldValue {
+                quickLookClip = clips.first(where: { $0.id == selectedClipId })
+            }
+        }
+    }
     @Published public var editingClip: ClipRecord? = nil
     @Published public var movingClip: ClipRecord? = nil
     @Published public var pastingClipId: UUID? = nil
@@ -137,7 +151,7 @@ public final class ClipboardViewModel: ObservableObject {
     @Published public var promptSnippet: SnippetRecord? = nil
     @Published public var promptSnippetVariables: [String] = []
 
-    private var thumbnailCache = NSCache<NSUUID, NSImage>()
+    private let thumbnailCache = ClipThumbnailCache()
     private var webMetadataCache: [UUID: WebLinkMetadata] = [:]
     @Published public var webMetadataVersion: Int = 0
     private var copyFeedbackTask: Task<Void, Never>?
@@ -254,6 +268,19 @@ public final class ClipboardViewModel: ObservableObject {
         isQuickLookVisible.toggle()
     }
 
+    public func moveQuickLookSelection(by offset: Int) {
+        moveSelection(by: offset, extendSelection: false)
+        quickLookClip = clips.first(where: { $0.id == selectedClipId })
+    }
+
+    public func finishQuickLook() {
+        if let id = quickLookClip?.id {
+            selectedClipId = id
+        }
+        quickLookClip = nil
+        scrollTargetSelectionTrigger = UUID()
+    }
+
     public func saveEditedText(for clipId: UUID, newText: String) {
         performUIAction { [self] in
             do {
@@ -297,7 +324,7 @@ public final class ClipboardViewModel: ObservableObject {
             databaseManager: databaseManager,
             onSuccess: { [weak self] fetched, hasMore, _ in
                 guard let self, self.loadVersion == version else { return }
-                let previousSelection = self.selectedClipId
+                let previousSelection = self.isQuickLookVisible ? self.quickLookClip?.id : self.selectedClipId
                 let isNewTop =
                     fetched.first.map { first in
                         first.id != self.lastTopClipId || self.lastTopClipUpdatedAt.map { first.updatedAt > $0 } == true
@@ -311,7 +338,7 @@ public final class ClipboardViewModel: ObservableObject {
 
                 self.lastTopClipId = fetched.first?.id
                 self.lastTopClipUpdatedAt = fetched.first?.updatedAt
-                if isNewTop && !self.isSelectionMode && self.pendingSelectionMoves.isEmpty {
+                if isNewTop && !self.isQuickLookVisible && !self.isSelectionMode && self.pendingSelectionMoves.isEmpty {
                     self.selectedIndex = 0
                     self.selectionManager.selectedIndex = 0
                     self.selectionManager.resetAnchor()
@@ -330,11 +357,19 @@ public final class ClipboardViewModel: ObservableObject {
                 for move in moves {
                     self.moveSelection(by: move.offset, extendSelection: move.extendSelection)
                 }
+                if self.isQuickLookVisible && !moves.isEmpty {
+                    self.quickLookClip = self.clips.first(where: { $0.id == self.selectedClipId })
+                }
+                if self.pendingMoveToList {
+                    self.pendingMoveToList = false
+                    self.promptMoveSelectedClipToList()
+                }
             },
             onFailure: { [weak self] _, _ in
                 guard let self, self.loadVersion == version else { return }
                 self.isLoadingClips = false
                 self.pendingSelectionMoves.removeAll()
+                self.pendingMoveToList = false
                 self.showToast("Could not load clipboard history")
             }
         )
@@ -874,12 +909,15 @@ public final class ClipboardViewModel: ObservableObject {
         showToast("Paste Queue cleared")
     }
 
+    private var isPastingFromQueue = false
+
     public func pasteNextFromQueue() {
-        guard let nextClip = queueManager.dequeue() else {
+        guard !isPastingFromQueue else { return }
+        guard let nextClip = queueManager.next else {
             showToast("Paste Queue is empty")
             return
         }
-        syncQueueFromManager()
+        isPastingFromQueue = true
 
         let isTrusted = pasteInjector.eventPoster.isProcessTrusted()
         let target = pasteTargetProcessIdentifier?()
@@ -887,12 +925,15 @@ public final class ClipboardViewModel: ObservableObject {
         if !appSettings.isDirectPasteEnabled || !isTrusted {
             performUIAction { [weak self] in
                 guard let self else { return }
+                defer { self.isPastingFromQueue = false }
                 do {
                     try await self.pasteInjector.copyToPasteboard(
                         clip: nextClip,
                         databaseManager: self.databaseManager,
                         pasteboard: self.pasteboard
                     )
+                    self.queueManager.remove(id: nextClip.id)
+                    self.syncQueueFromManager()
                     self.showToast("Copied next item! \(self.pasteQueue.count) remaining. Press ⌘V to paste.")
                 } catch {
                     self.reportPasteFailure(error)
@@ -903,6 +944,7 @@ public final class ClipboardViewModel: ObservableObject {
 
         performUIAction { [weak self] in
             guard let self else { return }
+            defer { self.isPastingFromQueue = false }
             do {
                 try await self.pasteInjector.paste(
                     clip: nextClip,
@@ -915,6 +957,8 @@ public final class ClipboardViewModel: ObservableObject {
                         self?.onClosePanel?()
                     }
                 )
+                self.queueManager.remove(id: nextClip.id)
+                self.syncQueueFromManager()
                 self.showToast("Pasted! \(self.pasteQueue.count) remaining in \(self.pasteQueueOrder == .fifo ? "Queue" : "Stack")")
             } catch {
                 self.reportPasteFailure(error)
@@ -1056,7 +1100,15 @@ public final class ClipboardViewModel: ObservableObject {
         }
     }
 
+    public func cancelPendingMoveToList() {
+        pendingMoveToList = false
+    }
+
     public func promptMoveSelectedClipToList() {
+        guard canActOnClips else {
+            pendingMoveToList = true
+            return
+        }
         guard selectedIndex >= 0 && selectedIndex < clips.count else { return }
         let clip = clips[selectedIndex]
         self.movingClip = clip
@@ -1120,14 +1172,17 @@ public final class ClipboardViewModel: ObservableObject {
         } else if digit == 2 {
             convertMovingClipToSnippet()
         } else {
-            let listIndex = digit == 0 ? 7 : (digit - 3)
-            if listIndex >= 0 && listIndex < lists.count {
-                let list = lists[listIndex]
-                assignClipToList(clip: clip, listId: list.id)
-                movingClip = nil
-                showToast("Moved to \"\(list.name)\"")
-            }
+            guard (0...9).contains(digit) else { return }
+            assignMovingClipToList(at: digit == 0 ? 7 : digit - 3)
         }
+    }
+
+    public func assignMovingClipToList(at index: Int) {
+        guard let clip = movingClip, lists.indices.contains(index) else { return }
+        let list = lists[index]
+        assignClipToList(clip: clip, listId: list.id)
+        movingClip = nil
+        showToast("Moved to \"\(list.name)\"")
     }
 
     public func deleteClip(_ clip: ClipRecord) {
@@ -1243,10 +1298,11 @@ public final class ClipboardViewModel: ObservableObject {
 
     private func pasteResolvedSnippetText(_ text: String) {
         let target = pasteTargetProcessIdentifier?()
-        Task { @MainActor [weak self] in
+        let allowInjection = appSettings.isDirectPasteEnabled
+        performUIAction { [weak self] in
             guard let self else { return }
             do {
-                try await pasteInjector.pasteText(text, pasteboard: pasteboard, targetProcessIdentifier: target) { [weak self] willSend in
+                try await pasteInjector.pasteText(text, pasteboard: pasteboard, targetProcessIdentifier: target, allowInjection: allowInjection) { [weak self] willSend in
                     guard let self else { return }
                     if willSend { onClosePanel?() }
                     else {
@@ -1265,7 +1321,7 @@ public final class ClipboardViewModel: ObservableObject {
 
     // MARK: - Image / File Thumbnail Helper
     public func imageThumbnail(for clip: ClipRecord) -> NSImage? {
-        if let cached = thumbnailCache.object(forKey: clip.id as NSUUID) { return cached }
+        if let cached = thumbnailCache.image(for: clip.id) { return cached }
         guard clip.primaryType == .image, thumbnailTasks.insert(clip.id).inserted else { return nil }
         let db = databaseManager
         Task { [weak self] in
@@ -1292,7 +1348,7 @@ public final class ClipboardViewModel: ObservableObject {
             guard let self else { return }
             self.thumbnailTasks.remove(clip.id)
             if let data, let image = NSImage(data: data) {
-                self.thumbnailCache.setObject(image, forKey: clip.id as NSUUID)
+                self.thumbnailCache.insert(image, for: clip.id)
                 self.thumbnailVersion &+= 1
             }
         }
@@ -1301,7 +1357,7 @@ public final class ClipboardViewModel: ObservableObject {
 
     public func fileIcon(for clip: ClipRecord) -> NSImage? {
         guard clip.primaryType == .file else { return nil }
-        if let cached = thumbnailCache.object(forKey: clip.id as NSUUID) { return cached }
+        if let cached = thumbnailCache.image(for: clip.id) { return cached }
         if thumbnailTasks.insert(clip.id).inserted {
             let db = databaseManager
             Task { [weak self] in
@@ -1312,7 +1368,7 @@ public final class ClipboardViewModel: ObservableObject {
                 guard let self else { return }
                 self.thumbnailTasks.remove(clip.id)
                 if let iconData, let icon = NSImage(data: iconData) {
-                    self.thumbnailCache.setObject(icon, forKey: clip.id as NSUUID)
+                    self.thumbnailCache.insert(icon, for: clip.id)
                     self.thumbnailVersion &+= 1
                 }
             }

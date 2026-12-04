@@ -107,7 +107,7 @@ public struct ClipboardListView: View {
                     ScrollView {
                         LazyVStack(spacing: 2) {
                             ForEach(Array(viewModel.clips.enumerated()), id: \.element.id) { index, clip in
-                                let shortcut = shortcutsManager.quickPasteShortcut(for: index, searchFocused: viewModel.isSearchFocused)
+                                let shortcut = shortcutsManager.quickPasteShortcut(for: index, searchFocused: viewModel.isSearchFocused, previewPresented: viewModel.isQuickLookVisible)
                                 ClipRowView(
                                     clip: clip,
                                     index: index,
@@ -150,9 +150,13 @@ public struct ClipboardListView: View {
                         .padding(.vertical, 4)
                     }
                     .onAppear {
-                        viewModel.selectMostRecentClip()
-                        if let firstId = viewModel.clips.first?.id {
-                            proxy.scrollTo(firstId, anchor: .top)
+                        if let id = viewModel.selectedClipId {
+                            proxy.scrollTo(id, anchor: .center)
+                        }
+                    }
+                    .onChange(of: viewModel.scrollTargetSelectionTrigger) { _, _ in
+                        if let id = viewModel.selectedClipId {
+                            proxy.scrollTo(id, anchor: .center)
                         }
                     }
                     .onChange(of: viewModel.scrollTargetTopTrigger) { _, _ in
@@ -217,17 +221,18 @@ public struct ClipboardListView: View {
             }
         }
         // QuickLook Popover
-        .sheet(isPresented: $viewModel.isQuickLookVisible) {
-            if viewModel.selectedIndex >= 0 && viewModel.selectedIndex < viewModel.clips.count {
-                let currentClip = viewModel.clips[viewModel.selectedIndex]
+        .sheet(isPresented: $viewModel.isQuickLookVisible, onDismiss: {
+            viewModel.finishQuickLook()
+        }) {
+            if let currentClip = viewModel.quickLookClip {
                 QuickLookPopoverView(
                     clip: currentClip,
                     databaseManager: viewModel.databaseManager,
                     onPrevious: {
-                        viewModel.moveSelectionUp()
+                        viewModel.moveQuickLookSelection(by: -1)
                     },
                     onNext: {
-                        viewModel.moveSelectionDown()
+                        viewModel.moveQuickLookSelection(by: 1)
                     },
                     onClose: {
                         viewModel.isQuickLookVisible = false

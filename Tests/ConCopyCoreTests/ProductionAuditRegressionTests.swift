@@ -415,6 +415,25 @@ final class ProductionAuditRegressionTests: XCTestCase {
         }
     }
 
+    func testPreviewHidesUnderlyingShortcutsAcrossFocusChanges() {
+        let manager = GlobalShortcutsManager.shared
+        let original = manager.swapNumericModifiers
+        defer { manager.setSwapNumericModifiers(original) }
+        for swapped in [false, true] {
+            manager.setSwapNumericModifiers(swapped)
+            for focused in [false, true] {
+                for index in 0..<36 {
+                    XCTAssertNil(manager.quickPasteShortcut(
+                        for: index, searchFocused: focused, previewPresented: true
+                    ))
+                }
+                XCTAssertNotNil(manager.quickPasteShortcut(
+                    for: 0, searchFocused: focused, previewPresented: false
+                ), "Closing the preview restores the list shortcuts")
+            }
+        }
+    }
+
     func testD10AdvertisedShortcutsMatchRoutingInEveryFocusAndModifierMode() throws {
         let manager = GlobalShortcutsManager.shared, original = manager.swapNumericModifiers
         defer { manager.setSwapNumericModifiers(original) }
@@ -521,4 +540,55 @@ final class ProductionAuditRegressionTests: XCTestCase {
         XCTAssertEqual(board.string(forType: .string), target.plainText, "The displayed badge must copy its record")
         panel.orderOut(nil)
     }
+    func testMoveShortcutWaitsForInitialLoad() async throws {
+        _ = NSApplication.shared
+        let (db, _) = try fixture()
+        let clip = try db.ingestCapturedClip(CapturedClip(plainText: "initial move"))
+        let vm = try viewModel(db, board: .withUniqueName())
+        let panel = FloatingPanel(viewModel: vm)
+        let previous = KeyboardShortcuts.getShortcut(for: .moveToList)
+        KeyboardShortcuts.setShortcut(.init(.m, modifiers: [.command]), for: .moveToList)
+        defer { KeyboardShortcuts.setShortcut(previous, for: .moveToList) }
+        let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+            modifierFlags: [.command], timestamp: 0, windowNumber: panel.windowNumber, context: nil,
+            characters: "m", charactersIgnoringModifiers: "m", isARepeat: false, keyCode: 46))
+        XCTAssertTrue(GlobalShortcutsManager.shared.matches(event: event, for: .moveToList))
+        panel.sendEvent(event)
+        // A subsequent refresh must preserve the request made during startup.
+        vm.loadClips()
+        await vm.waitForPendingLoads()
+        XCTAssertEqual(vm.movingClip?.id, clip.id)
+        panel.orderOut(nil)
+    }
+
+    func testClosingPanelCancelsMoveRequestedDuringLoad() async throws {
+        _ = NSApplication.shared
+        let (db, _) = try fixture()
+        _ = try db.ingestCapturedClip(CapturedClip(plainText: "cancel move"))
+        let vm = try viewModel(db, board: .withUniqueName())
+        let panel = FloatingPanel(viewModel: vm)
+        vm.promptMoveSelectedClipToList()
+        panel.orderOut(nil)
+        await vm.waitForPendingLoads()
+        XCTAssertNil(vm.movingClip)
+    }
+
+    func testMoveSupportsListsBeyondNumericShortcuts() async throws {
+        let (db, _) = try fixture()
+        let clip = try db.ingestCapturedClip(CapturedClip(plainText: "many lists"))
+        for index in 0..<10 { _ = try db.createList(name: "List \(index)") }
+        let vm = try viewModel(db, board: .withUniqueName())
+        await vm.waitForPendingLoads()
+        let target = vm.lists[9].id
+        vm.movingClip = clip
+        vm.assignMovingClipToList(at: 9)
+        await vm.waitForPendingLoads()
+        XCTAssertEqual(try db.fetchClip(id: clip.id)?.listId, target)
+        vm.movingClip = try db.fetchClip(id: clip.id)
+        let zeroTarget = vm.lists[7].id
+        vm.assignMovingClip(toOptionIndex: 0)
+        await vm.waitForPendingLoads()
+        XCTAssertEqual(try db.fetchClip(id: clip.id)?.listId, zeroTarget)
+    }
+
 }
