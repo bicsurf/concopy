@@ -206,6 +206,40 @@ final class ViewModelSelectionAndFavoriteTests: XCTestCase {
         XCTAssertEqual(viewModel.selectedClipId, first.id)
     }
 
+    func testQuickLookPreservesLastRecordAcrossReloadAndDismissal() async throws {
+        for i in 1...225 {
+            _ = try databaseManager.ingestCapturedClip(
+                CapturedClip(plainText: "Preview item \(i)", primaryType: .text)
+            )
+        }
+        viewModel.loadClips()
+        await viewModel.waitForPendingLoads()
+        viewModel.moveSelectionUp()
+        await viewModel.waitForPendingLoads()
+        let last = try XCTUnwrap(viewModel.clips.last)
+        XCTAssertEqual(viewModel.selectedClipId, last.id)
+
+        viewModel.isQuickLookVisible = true
+        XCTAssertEqual(viewModel.quickLookClip?.id, last.id)
+        _ = try databaseManager.ingestCapturedClip(
+            CapturedClip(plainText: "New capture during preview", primaryType: .text)
+        )
+        viewModel.loadClips()
+        await viewModel.waitForPendingLoads()
+        XCTAssertEqual(viewModel.quickLookClip?.id, last.id)
+        XCTAssertEqual(viewModel.selectedClipId, last.id)
+
+        viewModel.isQuickLookVisible = false
+        viewModel.finishQuickLook()
+        // SwiftUI can write the unchanged search value while restoring field focus.
+        viewModel.searchQuery = ""
+        await viewModel.waitForPendingLoads()
+        XCTAssertEqual(viewModel.clips.count, 226)
+        XCTAssertEqual(viewModel.selectedClipId, last.id)
+        XCTAssertNotNil(viewModel.scrollTargetSelectionTrigger)
+        XCTAssertNil(viewModel.quickLookClip)
+    }
+
     func testRapidArrowMovesContinueAcrossPagesBeforeWrapping() async throws {
         for i in 1...225 {
             _ = try databaseManager.ingestCapturedClip(
@@ -558,6 +592,48 @@ final class ViewModelSelectionAndFavoriteTests: XCTestCase {
         viewModel.selectMostRecentClip()
         XCTAssertEqual(viewModel.selectedIndex, 0)
         XCTAssertEqual(viewModel.selectedClipId, viewModel.clips.first?.id)
+    }
+
+    func testListAndFavoriteChangesPreserveOrderAndSelection() async throws {
+        let older = try databaseManager.ingestCapturedClip(CapturedClip(plainText: "Older list record"))
+        try await Task.sleep(nanoseconds: 20_000_000)
+        let newer = try databaseManager.ingestCapturedClip(CapturedClip(plainText: "Newer list record"))
+        let firstList = try databaseManager.createList(name: "First destination")
+        let secondList = try databaseManager.createList(name: "Second destination")
+        viewModel.loadLists()
+        viewModel.loadClips()
+        await viewModel.waitForPendingLoads()
+        viewModel.selectedIndex = 1
+
+        // Adding, moving between lists, and removing membership are metadata changes.
+        let originalUpdatedAt = try XCTUnwrap(databaseManager.fetchClip(id: older.id)).updatedAt
+        for destination in [firstList.id, secondList.id, nil] {
+            viewModel.assignClipToList(clip: older, listId: destination)
+            await viewModel.waitForPendingLoads()
+
+            let stored = try XCTUnwrap(databaseManager.fetchClip(id: older.id))
+            XCTAssertEqual(stored.listId, destination)
+            XCTAssertEqual(stored.updatedAt, originalUpdatedAt)
+            XCTAssertEqual(viewModel.clips.map(\.id), [newer.id, older.id])
+            XCTAssertEqual(viewModel.selectedClipId, older.id)
+        }
+
+        // Both starring and unstarring must also keep the current position.
+        for expectedFavorite in [true, false] {
+            viewModel.toggleFavorite(clip: older)
+            await viewModel.waitForPendingLoads()
+            let stored = try XCTUnwrap(databaseManager.fetchClip(id: older.id))
+            XCTAssertEqual(stored.isFavorite, expectedFavorite)
+            XCTAssertEqual(stored.updatedAt, originalUpdatedAt)
+            XCTAssertEqual(viewModel.clips.map(\.id), [newer.id, older.id])
+            XCTAssertEqual(viewModel.selectedClipId, older.id)
+        }
+
+        let autoStarred = try databaseManager.assignClip(
+            clipId: older.id, toListId: firstList.id, markFavorite: true
+        )
+        XCTAssertTrue(autoStarred.isFavorite)
+        XCTAssertEqual(autoStarred.updatedAt, originalUpdatedAt)
     }
 
     func testAssignClipToListDoesNotMarkFavoriteAndProtectsFromPruning() async throws {

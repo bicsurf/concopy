@@ -7,6 +7,14 @@ Note November 24, 2026 — multi-image batch paste resolved on branch `fix/batch
 
 Updated on **November 27, 2026**. This file summarizes the verified working tree state for developers continuing development. Architectural constraints remain in [AGENTS.md](AGENTS.md); version history is maintained in [CHANGELOG.md](CHANGELOG.md).
 
+Note November 30, 2026 — keyboard arrow navigation in the Move-to-List sheet (`MoveToListSheetView`):
+1. **Arrow keys (↑/↓, keyCodes 126/125)**: move a keyboard highlight through the options (All, Favorites, Snippet, up to 7 lists).
+2. **Return/Enter (keyCodes 36/76)**: activate the highlighted option; maps to `assignMovingClipToAll()` (row 0), `assignMovingClip(toOptionIndex: 1)` (Favorites), or `assignMovingClip(toOptionIndex: highlightedIndex)` (Snippet / lists).
+3. **Visual focus**: `ConCopyTheme.Rows.selectedBorder` overlay on the highlighted row, distinct from the existing `selectedBackground` (current clip state).
+4. Existing ⌘/⌘⌥ `A` and `1..9` shortcuts and `ESC` remain unchanged. Handled in the existing `NSEvent.addLocalMonitorForEvents` in `onAppear`.
+5. **Verification**: `swift build`, `swift build -c release`, and `swift build -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors` all pass with zero warnings; `swift test` 254 tests / 1 skipped / 0 failures.
+6. **Unrelated test fix**: `Tests/ConCopyCoreTests/DeepAuditProbeTests.swift:22` called `SnippetVariableResolver.resolve("{DATE}")` without the `template:` label after the `resolve` signature gained named params; added the label to restore test compilation.
+
 ---
 
 ## Current Status
@@ -130,19 +138,21 @@ swift build -c release
 swift test
 ```
 
-Release compilation must pass with **zero warnings**. The test suite currently contains **250 tests**, including one optional test.
+Release compilation must pass with **zero warnings**. The test suite currently contains **260 XCTest tests** (including one optional test) and **8 Swift Testing tests**.
 
-Latest verification run (November 27, 2026):
+Latest verification run (December 1, 2026):
 
 | Check | Result |
 | --- | --- |
 | `swift build` | Passed, zero warnings. |
 | `swift build -c release` | Passed, zero warnings. |
-| `swift test` | 250 tests, 249 passed, 1 skipped, 0 failures. |
+| `swift test` | XCTest: 259 passed, 1 skipped; Swift Testing: 8 passed; 0 failures. |
 | `swift build -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors` | Passed. |
 | Shell syntax checks and `bash scripts/tests/release-scripts-tests.sh` | Passed. |
 
 The optional test `ExternalImportTests.testRealUserExportIfPresent` requires `CONCOPY_TEST_CEP_PATH` set to a valid Copy ’Em `.cep` export file. Skipping this test is expected in environments without local fixtures.
+
+Release audit fixes: reject non-finite color components and safely normalize public RGBA inputs; honor copy-only mode for snippets, including variable substitution; preserve paste queue items on failure and consume a single item only after a successful operation. Five regression tests in `ReleaseAuditRegressionTests` cover these paths, including repeated queue commands and trusted paste behavior.
 
 ---
 
@@ -150,4 +160,4 @@ The optional test `ExternalImportTests.testRealUserExportIfPresent` requires `CO
 
 1. **Real Copy ’Em Export Fixture**: Run optional test with `CONCOPY_TEST_CEP_PATH` when real-world sample archives are available. Current suite validates synthetic fixtures.
 2. **Multi-Mac iCloud Sync**: Validate offline changes, concurrent edits, and convergence across physical Macs.
-3. **App Store & Packaging Pipeline**: Validate `.app` bundle, entitlements, code signing, and DMG generation with `./scripts/build-dmg.sh` before release.
+3. **Distribution signing and notarization**: Packaging verified on December 1, 2026: universal app (arm64/x86_64), macOS 14 minimum, valid bundle and ad-hoc resource seal; DMG checksums valid, embedded app identical, Applications link correct. Gatekeeper rejects both artifacts: app uses ad-hoc signing without entitlements/hardened runtime; DMG is unsigned; neither has a stapled notarization ticket. Developer ID signing and notarization remain required for Gatekeeper-accepted distribution. Only an Apple Development identity is available locally. Universal packaging also emits an x86_64 deprecation warning from the host toolchain. See `build/packaging-audit/verification.md`.

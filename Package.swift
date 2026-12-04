@@ -54,7 +54,8 @@ let package = Package(
                 "ConCopyCore",
                 "ConCopyUI"
             ],
-            path: "Tests/ConCopyCoreTests"
+            path: "Tests/ConCopyCoreTests",
+            resources: [.copy("Fixtures/ImagePerformance")]
         )
     ]
 )

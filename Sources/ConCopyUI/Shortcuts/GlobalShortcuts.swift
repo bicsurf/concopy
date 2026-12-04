@@ -173,7 +173,10 @@ public final class GlobalShortcutsManager: ObservableObject {
         swapNumericModifiers ? "⌘" : "⌘⌥"
     }
 
-    public func quickPasteShortcut(for index: Int, searchFocused: Bool) -> QuickPasteShortcut? {
+    public func quickPasteShortcut(for index: Int, searchFocused: Bool, previewPresented: Bool = false) -> QuickPasteShortcut? {
+        // A preview owns keyboard input. Its focus change must not reveal shortcuts
+        // for the list behind the sheet.
+        guard !previewPresented else { return nil }
         guard let label = QuickPasteShortcutMapper.label(forIndex: index) else { return nil }
         if index < 10 { return QuickPasteShortcut(label: label, modifierSymbol: quickPasteModifierSymbol) }
         guard !searchFocused, let character = label.first, !isCharacterReservedForCommands(character) else { return nil }

@@ -131,6 +131,7 @@ public final class FloatingPanel: NSPanel {
     }
 
     public override func orderOut(_ sender: Any?) {
+        viewModel.cancelPendingMoveToList()
         saveFrame(usingName: "ConCopyFloatingPanelFrame")
         viewModel.isSearchFocused = false
         super.orderOut(sender)

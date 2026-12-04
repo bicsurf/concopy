@@ -426,9 +426,10 @@ public struct PasteInjector: Sendable {
     @discardableResult
     public func pasteText(_ text: String, pasteboard: NSPasteboard = .general,
         targetProcessIdentifier: pid_t? = nil,
+        allowInjection: Bool = true,
         beforeEventHook: ((_ willSendEvent: Bool) -> Void)? = nil) async throws -> PasteResult {
         let target = targetProcessIdentifier ?? frontmostProcessIdentifier()
-        let shouldInject = eventPoster.isProcessTrusted()
+        let shouldInject = allowInjection && eventPoster.isProcessTrusted()
         let slot = try await PasteOperationCoordinator.shared.acquire(pasteboard)
         defer { PasteOperationCoordinator.shared.release(pasteboard, id: slot) }
         if shouldInject { try validateDestination(target, allowingOwnProcess: true) }
