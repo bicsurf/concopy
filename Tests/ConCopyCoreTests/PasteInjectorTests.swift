@@ -81,6 +81,59 @@ final class PasteInjectorTests: XCTestCase {
         XCTAssertNotNil(pasteboard.data(forType: PasteInjector.internalPasteMarker))
     }
 
+    func testImageRestoreDoesNotOfferOCRText() throws {
+        for capturedText in [nil, "Captured image text"] {
+            let imageData = Data([1, 2, 3])
+            let original = try databaseManager.ingestCapturedClip(CapturedClip(
+                plainText: capturedText, primaryType: .image,
+                representations: ["public.png": imageData, "public.html": Data("<p>Text</p>".utf8)]))
+            try databaseManager.updateOCRText(clipId: original.id, ocrText: "Recognized text")
+            let clip = try XCTUnwrap(databaseManager.fetchClip(id: original.id))
+            let board = NSPasteboard.withUniqueName()
+            defer { board.releaseGlobally() }
+
+            try PasteInjector().preparePasteboard(
+                for: clip, payloads: databaseManager.fetchPayloads(forClipId: clip.id),
+                databaseManager: databaseManager, pasteboard: board)
+
+            XCTAssertEqual(board.data(forType: .png), imageData)
+            XCTAssertNil(board.string(forType: .string))
+            XCTAssertNil(board.data(forType: .html))
+            XCTAssertNotNil(board.data(forType: PasteInjector.internalPasteMarker))
+        }
+    }
+
+    @MainActor
+    func testImagePasteAndCopyKeepImageUnlessTextIsExplicitlyRequested() async throws {
+        let imageData = Data([4, 5, 6])
+        let original = try databaseManager.ingestCapturedClip(CapturedClip(
+            plainText: "Recognized text", primaryType: .image, representations: ["public.png": imageData]))
+        let clip = try XCTUnwrap(databaseManager.fetchClip(id: original.id))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let poster = MockCGEventPoster()
+        let injector = PasteInjector(eventPoster: poster)
+
+        try await injector.copyToPasteboard(clip: clip, databaseManager: databaseManager, pasteboard: board)
+        XCTAssertEqual(board.data(forType: .png), imageData)
+        XCTAssertNil(board.string(forType: .string))
+
+        try await injector.paste(clip: clip, databaseManager: databaseManager, pasteboard: board)
+        XCTAssertEqual(poster.postCommandVCalledCount, 1)
+        XCTAssertEqual(board.data(forType: .png), imageData)
+        XCTAssertNil(board.string(forType: .string))
+
+        try await injector.copyToPasteboard(
+            clip: clip, databaseManager: databaseManager, pasteboard: board, forcePlainText: true)
+        XCTAssertEqual(board.string(forType: .string), "Recognized text")
+        XCTAssertNil(board.data(forType: .png))
+
+        try await injector.copyToPasteboard(
+            clip: clip, databaseManager: databaseManager, pasteboard: board, transformation: .uppercase)
+        XCTAssertEqual(board.string(forType: .string), "RECOGNIZED TEXT")
+        XCTAssertNil(board.data(forType: .png))
+    }
+
     func testForcePlainTextMode() throws {
         let rtfData = Data("{\\rtf1 Rich text sample}".utf8)
         let htmlData = Data("<p>Rich text sample</p>".utf8)

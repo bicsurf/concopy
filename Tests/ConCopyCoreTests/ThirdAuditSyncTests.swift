@@ -4,6 +4,38 @@ import XCTest
 @testable import ConCopyCore
 
 final class ThirdAuditSyncTests: XCTestCase {
+    func testStreamedPublicationPreservesWireValuesAndBoundsPayloadBuffers() throws {
+        let date = Date(timeIntervalSince1970: 1234.125)
+        let bytes = Data(repeating: 255, count: 2 * 1024 * 1024)
+        let item = BackupPayloadItem(utiType: "public.png", base64Data: bytes.base64EncodedString(), byteSize: bytes.count)
+        let clip = ClipRecord(contentHash: CapturedClip.hash(bytes), plainText: "\"payloads\":{} / é 🖼",
+            primaryType: .image, updatedAt: date)
+        let state = CloudSyncState(lastModifiedDeviceId: "device", updatedAt: date, clips: [clip],
+            payloads: ["a": [item], "b": [item]], revisions: ["clip:a": date],
+            metadataRevisions: ["a": ["name": date]])
+        var result = Data()
+        var largestChunk = 0
+        try state.writeJSON {
+            largestChunk = max(largestChunk, $0.count)
+            result.append($0)
+        }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        let expected = try encoder.encode(state)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: result) as? NSDictionary,
+            try JSONSerialization.jsonObject(with: expected) as? NSDictionary)
+        XCTAssertLessThan(largestChunk, result.count / 2)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(CloudSyncState.self, from: result)
+        XCTAssertEqual(decoded.payloads, state.payloads)
+        XCTAssertEqual(decoded.revisions, state.revisions)
+        XCTAssertEqual(decoded.metadataRevisions, state.metadataRevisions)
+        var repeated = Data()
+        try decoded.writeJSON { repeated.append($0) }
+        XCTAssertEqual(result, repeated)
+    }
     private var directory = FileManager.default.temporaryDirectory
     override func setUpWithError() throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("ThirdSync-\(UUID())")
@@ -97,6 +129,29 @@ final class ThirdAuditSyncTests: XCTestCase {
         XCTAssertNil(try a.fetchClip(id: first.id)?.customName)
         XCTAssertNil(try a.fetchClip(id: first.id)?.listId)
     }
+    func testLargeEqualRevisionImagePayloadsConvergeAndRemainIdempotent() throws {
+        let date = Date(timeIntervalSince1970: 1000)
+        let bytes = Data(repeating: 7, count: 2 * 1024 * 1024)
+        let clip = ClipRecord(contentHash: CapturedClip.hash(bytes), primaryType: .image,
+            createdAt: date, updatedAt: date)
+        let key = clip.id.uuidString.lowercased()
+        let payload = BackupPayloadItem(utiType: "public.png", base64Data: bytes.base64EncodedString(), byteSize: bytes.count)
+        let state = CloudSyncState(clips: [clip], payloads: [key: [payload]], revisions: ["clip:" + key: date])
+        let identical = try CloudDriveSyncWorker.merge(state, state)
+        XCTAssertEqual(identical.payloads[key], [payload])
+        XCTAssertEqual(identical.clips.count, 1)
+
+        var different = state
+        let otherBytes = Data(repeating: 8, count: bytes.count)
+        let other = BackupPayloadItem(utiType: "public.png", base64Data: otherBytes.base64EncodedString(), byteSize: otherBytes.count)
+        different.payloads[key] = [other]
+        let ab = try CloudDriveSyncWorker.merge(state, different)
+        let ba = try CloudDriveSyncWorker.merge(different, state)
+        XCTAssertEqual(ab.payloads, ba.payloads)
+        XCTAssertEqual(ab.clips, ba.clips)
+        XCTAssertEqual(try CloudDriveSyncWorker.merge(ab, state).payloads, ab.payloads)
+    }
+
     func testC02IndependentMetadataFieldsAndContentConvergeAfterSerialization() throws {
         let date = Date(timeIntervalSince1970: 1000.123456)
         let list = ClipListRecord(name: "Work")

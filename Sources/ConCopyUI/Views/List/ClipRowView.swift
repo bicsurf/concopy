@@ -98,6 +98,36 @@ public struct ClipRowView: View, Equatable {
             shouldMaskSensitive: shouldMaskSensitive, isRevealed: isRevealedLocally)
     }
 
+    private var imagePreview: some View {
+        ZStack(alignment: .bottomTrailing) {
+            Group {
+                if let thumbnailImage {
+                    Image(nsImage: thumbnailImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                } else {
+                    Image(systemName: "photo")
+                        .font(.system(size: 28))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 112)
+            .background(Color.primary.opacity(0.035))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            if let appIconImage {
+                Image(nsImage: appIconImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 18, height: 18)
+                    .padding(4)
+            }
+        }
+    }
+
     public var body: some View {
         HStack(spacing: 4) {
             Button(action: onToggleCheck) {
@@ -116,97 +146,101 @@ public struct ClipRowView: View, Equatable {
                 onRowClick?()
             } label: {
                 HStack(spacing: 10) {
-                    // Type Icon Badge or Preview
-                    if let thumb = thumbnailImage {
-                        ZStack(alignment: .bottomTrailing) {
-                            Image(nsImage: thumb)
-                                .resizable()
-                                .scaledToFill()
-                                .frame(width: 26, height: 26)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .stroke(Color.primary.opacity(0.12), lineWidth: 0.5)
-                                )
-                            if let appIcon = appIconImage {
-                                Image(nsImage: appIcon)
+                    if clip.primaryType == .image {
+                        imagePreview
+                    } else {
+                        // Type Icon Badge or Preview
+                        if let thumb = thumbnailImage {
+                            ZStack(alignment: .bottomTrailing) {
+                                Image(nsImage: thumb)
                                     .resizable()
-                                    .interpolation(.high)
-                                    .scaledToFit()
-                                    .frame(width: 12, height: 12)
-                                    .offset(x: 2, y: 2)
+                                    .scaledToFill()
+                                    .frame(width: 26, height: 26)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .stroke(Color.primary.opacity(0.12), lineWidth: 0.5)
+                                    )
+                                if let appIcon = appIconImage {
+                                    Image(nsImage: appIcon)
+                                        .resizable()
+                                        .interpolation(.high)
+                                        .scaledToFit()
+                                        .frame(width: 12, height: 12)
+                                        .offset(x: 2, y: 2)
+                                }
                             }
-                        }
-                        .frame(width: 26, height: 26)
-                    } else if let icon = fileIconImage {
-                        ZStack(alignment: .bottomTrailing) {
-                            Image(nsImage: icon)
+                            .frame(width: 26, height: 26)
+                        } else if let icon = fileIconImage {
+                            ZStack(alignment: .bottomTrailing) {
+                                Image(nsImage: icon)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 24, height: 24)
+                                if let appIcon = appIconImage {
+                                    Image(nsImage: appIcon)
+                                        .resizable()
+                                        .interpolation(.high)
+                                        .scaledToFit()
+                                        .frame(width: 11, height: 11)
+                                        .offset(x: 2, y: 2)
+                                }
+                            }
+                            .frame(width: 24, height: 24)
+                        } else if let appIcon = appIconImage {
+                            Image(nsImage: appIcon)
                                 .resizable()
+                                .interpolation(.high)
                                 .scaledToFit()
                                 .frame(width: 24, height: 24)
-                            if let appIcon = appIconImage {
-                                Image(nsImage: appIcon)
-                                    .resizable()
-                                    .interpolation(.high)
-                                    .scaledToFit()
-                                    .frame(width: 11, height: 11)
-                                    .offset(x: 2, y: 2)
+                                .shadow(color: Color.black.opacity(0.15), radius: 1, x: 0, y: 0.5)
+                        } else if let color = ColorParser.parse(clip.plainText ?? "") {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(color.swiftUIColor)
+                                    .frame(width: 24, height: 24)
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(Color.primary.opacity(0.2), lineWidth: 1)
+                                    .frame(width: 24, height: 24)
+                            }
+                        } else {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(typeBadgeBackground)
+                                    .frame(width: 24, height: 24)
+                                typeIcon
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(typeBadgeForeground)
                             }
                         }
-                        .frame(width: 24, height: 24)
-                    } else if let appIcon = appIconImage {
-                        Image(nsImage: appIcon)
-                            .resizable()
-                            .interpolation(.high)
-                            .scaledToFit()
-                            .frame(width: 24, height: 24)
-                            .shadow(color: Color.black.opacity(0.15), radius: 1, x: 0, y: 0.5)
-                    } else if let color = ColorParser.parse(clip.plainText ?? "") {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(color.swiftUIColor)
-                                .frame(width: 24, height: 24)
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .stroke(Color.primary.opacity(0.2), lineWidth: 1)
-                                .frame(width: 24, height: 24)
-                        }
-                    } else {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(typeBadgeBackground)
-                                .frame(width: 24, height: 24)
-                            typeIcon
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(typeBadgeForeground)
-                        }
-                    }
 
-                    if let meta = linkMetadata, let title = meta.title, !title.isEmpty {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(title)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Text(displayPreviewText)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        HStack(spacing: 6) {
-                            if shouldMaskSensitive && !isRevealedLocally {
-                                Image(systemName: "lock.shield.fill")
+                        if let meta = linkMetadata, let title = meta.title, !title.isEmpty {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(title)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(displayPreviewText)
                                     .font(.system(size: 11))
-                                    .foregroundStyle(ConCopyTheme.Accents.primary)
-                                    .help("Sensitive content masked (Privacy Shield). Hover/click or QuickLook to reveal.")
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
-                            Text(displayPreviewText)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            HStack(spacing: 6) {
+                                if shouldMaskSensitive && !isRevealedLocally {
+                                    Image(systemName: "lock.shield.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(ConCopyTheme.Accents.primary)
+                                        .help("Sensitive content masked (Privacy Shield). Hover/click or QuickLook to reveal.")
+                                }
+                                Text(displayPreviewText)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     if isPasting {
                         ProgressView().controlSize(.mini)

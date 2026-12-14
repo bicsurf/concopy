@@ -577,6 +577,83 @@ final class ViewModelSelectionAndFavoriteTests: XCTestCase {
         XCTAssertTrue(viewModel.selectedClipIds.isEmpty)
     }
 
+    func testPanelReopeningRestoresSelectedRecordAndScrollTarget() async throws {
+        for index in 0..<3 {
+            _ = try databaseManager.ingestCapturedClip(CapturedClip(plainText: "Panel record \(index)"))
+        }
+        viewModel.loadClips()
+        await viewModel.waitForPendingLoads()
+        let selected = viewModel.clips[1]
+        viewModel.selectSingle(clipId: selected.id)
+        viewModel.prepareForPanelClose()
+        let previousScrollTrigger = viewModel.scrollTargetSelectionTrigger
+
+        viewModel.prepareForPanelOpen()
+        await viewModel.waitForPendingLoads()
+
+        XCTAssertEqual(viewModel.selectedClipId, selected.id)
+        XCTAssertNotEqual(viewModel.scrollTargetSelectionTrigger, previousScrollTrigger)
+    }
+
+    func testPanelReopeningRestoresRecordPushedBeyondFirstPageWhileHidden() async throws {
+        let selected = try databaseManager.ingestCapturedClip(CapturedClip(plainText: "Saved panel selection"))
+        viewModel.loadClips()
+        await viewModel.waitForPendingLoads()
+        viewModel.selectSingle(clipId: selected.id)
+        viewModel.prepareForPanelClose()
+
+        for index in 0..<105 {
+            _ = try databaseManager.ingestCapturedClip(CapturedClip(plainText: "Hidden acquisition \(index)"))
+        }
+        viewModel.loadClips()
+        await viewModel.waitForPendingLoads()
+        XCTAssertFalse(viewModel.clips.contains(where: { $0.id == selected.id }))
+
+        viewModel.prepareForPanelOpen()
+        // A concurrent refresh must not discard the restoration request.
+        viewModel.loadClips()
+        await viewModel.waitForPendingLoads()
+
+        XCTAssertEqual(viewModel.selectedClipId, selected.id)
+        XCTAssertGreaterThanOrEqual(viewModel.selectedIndex, 100)
+    }
+
+    func testPanelReopeningPreservesSearchAndFilteredSelection() async throws {
+        for text in ["Matching first", "Matching second", "Other record"] {
+            _ = try databaseManager.ingestCapturedClip(CapturedClip(plainText: text))
+        }
+        viewModel.searchQuery = "Matching"
+        await viewModel.waitForPendingLoads()
+        let selected = viewModel.clips[1]
+        viewModel.selectSingle(clipId: selected.id)
+        viewModel.prepareForPanelClose()
+        viewModel.prepareForPanelOpen()
+        await viewModel.waitForPendingLoads()
+
+        XCTAssertEqual(viewModel.searchQuery, "Matching")
+        XCTAssertEqual(viewModel.clips.count, 2)
+        XCTAssertEqual(viewModel.selectedClipId, selected.id)
+    }
+
+    func testPanelReopeningFallsBackWhenSavedRecordWasDeleted() async throws {
+        for index in 0..<3 {
+            _ = try databaseManager.ingestCapturedClip(CapturedClip(plainText: "Deletion record \(index)"))
+        }
+        viewModel.loadClips()
+        await viewModel.waitForPendingLoads()
+        let selected = viewModel.clips[2]
+        viewModel.selectSingle(clipId: selected.id)
+        viewModel.prepareForPanelClose()
+        try databaseManager.deleteClip(clipId: selected.id)
+
+        viewModel.prepareForPanelOpen()
+        await viewModel.waitForPendingLoads()
+
+        XCTAssertNotEqual(viewModel.selectedClipId, selected.id)
+        XCTAssertNotNil(viewModel.selectedClipId)
+        XCTAssertLessThan(viewModel.selectedIndex, viewModel.clips.count)
+    }
+
     func testSelectMostRecentClipResetsSelectionToFirst() async throws {
         _ = try databaseManager.ingestCapturedClip(
             CapturedClip(plainText: "Clip A", primaryType: .text)

@@ -1,7 +1,7 @@
 import Foundation
 import GRDB
 
-public struct BackupPayloadItem: Codable, Sendable {
+public struct BackupPayloadItem: Codable, Sendable, Equatable {
     public let utiType: String
     public let base64Data: String
     public let byteSize: Int
