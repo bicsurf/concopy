@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import GRDB
 
 public enum CloudSyncStatus: String, Sendable, Codable { case idle, syncing, unavailable, error }
@@ -55,7 +56,7 @@ public struct CloudSyncState: Codable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = try c.decode(Int.self, forKey: .version)
-        guard (1...2).contains(version) else { throw ArchiveError.unsupportedVersion(version) }
+        guard (1...3).contains(version) else { throw ArchiveError.unsupportedVersion(version) }
         lastModifiedDeviceId = try c.decode(String.self, forKey: .lastModifiedDeviceId)
         updatedAt = try c.decode(Date.self, forKey: .updatedAt)
         clips = try c.decode([ClipRecord].self, forKey: .clips)
@@ -106,9 +107,45 @@ public struct CloudSyncState: Codable, Sendable {
     }
     static func id(_ id: UUID) -> String { id.uuidString.lowercased() }
     static func key(_ kind: String, _ id: UUID) -> String { kind + ":" + self.id(id) }
+
+    /// Keep publication buffers bounded by one clip instead of the entire Base64 archive.
+    /// Metadata uses the normal Codable contract; only the large payload dictionary is streamed.
+    func writeJSON(append: (Data) throws -> Void) throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        var metadata = self
+        metadata.payloads = [:]
+        let metadataBytes = try encoder.encode(metadata)
+        // Locate the top-level payload field structurally, rather than matching user text.
+        let fields = try JSONSerialization.jsonObject(with: metadataBytes) as? [String: Any]
+        guard let fields else { throw CocoaError(.coderInvalidValue) }
+        try append(Data("{".utf8))
+        for (index, key) in fields.keys.sorted().enumerated() {
+            if index > 0 { try append(Data(",".utf8)) }
+            try append(encoder.encode(key))
+            try append(Data(":".utf8))
+            if key == "payloads" {
+                try append(Data("{".utf8))
+                for (offset, id) in payloads.keys.sorted().enumerated() {
+                    try autoreleasepool {
+                        if offset > 0 { try append(Data(",".utf8)) }
+                        try append(encoder.encode(id))
+                        try append(Data(":".utf8))
+                        try append(encoder.encode(payloads[id] ?? []))
+                    }
+                }
+                try append(Data("}".utf8))
+            } else if let value = fields[key] {
+                try append(JSONSerialization.data(withJSONObject: value,
+                    options: [.fragmentsAllowed, .sortedKeys]))
+            }
+        }
+        try append(Data("}".utf8))
+    }
 }
 
-private struct SyncClipValue: Encodable {
+private struct SyncClipValue: Encodable, Equatable {
     var record: ClipRecord
     var payloads: [BackupPayloadItem]
 }
@@ -138,7 +175,7 @@ public actor CloudDriveSyncWorker {
     /// Include placeholder names so a peer that has not downloaded yet cannot be silently skipped.
     private func remoteFileURLs() throws -> [URL] {
         var urls = Set([syncFileURL, legacySyncFileURL])
-        for directory in [syncDirectoryURL, devicesDirectoryURL] {
+        for directory in [syncDirectoryURL, syncDirectoryURL.appendingPathComponent("devices"), devicesDirectoryURL] {
             guard FileManager.default.fileExists(atPath: directory.path) else { continue }
             for entry in try FileManager.default.contentsOfDirectory(atPath: directory.path) {
                 let name = entry.hasPrefix(".") && entry.hasSuffix(".icloud")
@@ -186,7 +223,7 @@ public actor CloudDriveSyncWorker {
         legacySyncFileURL = syncDirectoryURL.appendingPathComponent("sync-state-v1.json")
         let assignedDeviceId = deviceId ?? DeviceIdentifierProvider.currentDeviceId()
         self.deviceId = assignedDeviceId
-        devicesDirectoryURL = syncDirectoryURL.appendingPathComponent("devices", isDirectory: true)
+        devicesDirectoryURL = syncDirectoryURL.appendingPathComponent("devices-v3", isDirectory: true)
         myDeviceFileURL = devicesDirectoryURL.appendingPathComponent("\(assignedDeviceId).json")
         self.excludeSensitiveFromSyncProvider = excludeSensitiveFromSync
         self.startDownload = startDownload
@@ -221,19 +258,20 @@ public actor CloudDriveSyncWorker {
         guard isAuthorized(), !Task.isCancelled else { return (false, .idle) }
         guard isDriveAvailable() else { return (false, .unavailable) }
         var rollbackBlobs: [String] = []
+        defer { try? FileManager.default.removeItem(at: stagingURL) }
         do {
             try FileManager.default.createDirectory(at: syncDirectoryURL, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: devicesDirectoryURL, withIntermediateDirectories: true)
             let remoteURLs = try remoteFileURLs()
             for url in remoteURLs + [myDeviceFileURL] where try isDownloadPending(url) { return (false, .syncing) }
             // Hash the actual input bytes, including peers, rather than only our own file's attributes.
-            let inputs = try remoteURLs.compactMap { url -> (URL, Data)? in
+            let inputs = try remoteURLs.compactMap { url -> (URL, String)? in
                 guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-                return (url, try Data(contentsOf: url))
+                return (url, try Self.fileDigest(url))
             }
             let remoteDigest = CapturedClip.hash(inputs.reduce(into: Data()) { bytes, input in
                 bytes.append(Data(input.0.path.utf8)); bytes.append(0)
-                bytes.append(Data(CapturedClip.hash(input.1).utf8)); bytes.append(0)
+                bytes.append(Data(input.1.utf8)); bytes.append(0)
             })
             let excludeSensitive = excludeSensitiveFromSyncProvider()
             let currentFingerprint = try fingerprint(remoteDigest: remoteDigest, excludeSensitive: excludeSensitive)
@@ -248,38 +286,49 @@ public actor CloudDriveSyncWorker {
                 result = Result {
                     try Task.checkCancellation()
                     guard isAuthorized() else { throw CancellationError() }
-                    let decoder = JSONDecoder()
-                    decoder.dateDecodingStrategy = .iso8601
                     var remote = CloudSyncState(updatedAt: .distantPast)
-                    for (inputURL, data) in inputs {
+                    for (inputURL, digest) in inputs {
                         do {
-                            remote = try Self.merge(remote, decoder.decode(CloudSyncState.self, from: data))
+                            remote = try autoreleasepool {
+                                try Self.merge(remote, self.readState(at: inputURL, digest: digest))
+                            }
                             for conflict in NSFileVersion.unresolvedConflictVersionsOfItem(at: inputURL) ?? [] {
-                                remote = try Self.merge(remote, decoder.decode(CloudSyncState.self, from: Data(contentsOf: conflict.url)))
+                                remote = try autoreleasepool {
+                                    try Self.merge(remote, self.readState(at: conflict.url, digest: Self.fileDigest(conflict.url)))
+                                }
                             }
                         } catch {
+                            if error is BlobReadError || inputURL.deletingLastPathComponent() == self.devicesDirectoryURL { throw error }
                             if inputURL == self.syncFileURL || inputURL == self.legacySyncFileURL { throw error }
                             ConCopyLogger.sync.error("Skipping invalid peer sync file: \(error.localizedDescription, privacy: .private)")
-                        }
-                    }
-
-                    // Recover validated bytes from our own snapshot without replaying its metadata.
-                    var recovery = remote
-                    if FileManager.default.fileExists(atPath: url.path) {
-                        do {
-                            let own = try decoder.decode(CloudSyncState.self, from: Data(contentsOf: url))
-                            for (id, payloads) in own.payloads {
-                                recovery.payloads[id, default: []].append(contentsOf: payloads)
-                            }
-                        } catch {
-                            ConCopyLogger.sync.error("Skipping invalid local cloud recovery snapshot: \(error.localizedDescription, privacy: .private)")
                         }
                     }
 
                     var changed = false
                     // Keep the writer locked across snapshot + merge + apply; local edits cannot be overwritten by a stale snapshot.
                     try databaseManager.dbWriter.write { db in
-                        let (local, repaired) = try self.snapshot(db, repairingFrom: recovery, isAuthorized: isAuthorized)
+                        let local: CloudSyncState
+                        let repaired: Bool
+                        do {
+                            local = try self.snapshot(db)
+                            repaired = false
+                        } catch {
+                            // Decode our large cloud snapshot only when local bytes actually need repair.
+                            var recovery = remote
+                            if FileManager.default.fileExists(atPath: url.path) {
+                                do {
+                                    let own = try autoreleasepool {
+                                        try self.readState(at: url, digest: Self.fileDigest(url))
+                                    }
+                                    for (id, payloads) in own.payloads {
+                                        recovery.payloads[id, default: []].append(contentsOf: payloads)
+                                    }
+                                } catch {
+                                    ConCopyLogger.sync.error("Skipping invalid local cloud recovery snapshot: \(error.localizedDescription, privacy: .private)")
+                                }
+                            }
+                            (local, repaired) = try self.snapshot(db, repairingFrom: recovery, isAuthorized: isAuthorized)
+                        }
                         // Local private clips must survive remote withdrawals and stale peer copies.
                         let privateClips = excludeSensitive ? local.clips.filter(\.isSensitive) : []
                         let privateHashes = Set(privateClips.map(\.contentHash))
@@ -302,13 +351,17 @@ public actor CloudDriveSyncWorker {
                                 ?? merged.clips.first { CloudSyncState.id($0.id) == id }?.updatedAt ?? Date()
                         }
 
-                        let encoder = JSONEncoder()
-                        encoder.dateEncodingStrategy = .iso8601
-                        encoder.outputFormatting = [.sortedKeys]
-                        let encoded = try encoder.encode(publicationState)
-
-                        // Write to devices/<deviceId>.json atomically
-                        try self.atomicWrite(data: encoded, to: self.myDeviceFileURL)
+                        for (id, payloads) in publicationState.payloads {
+                            publicationState.payloads[id] = try autoreleasepool {
+                                let bytes = try ArchiveManager.validatedRepresentations(payloads)
+                                return try payloads.map { payload in
+                                    guard let data = bytes[payload.utiType] else { throw BlobReadError.invalid }
+                                    return try self.externalPayload(uti: payload.utiType, data: data)
+                                }
+                            }
+                        }
+                        publicationState.version = 3
+                        try self.atomicWrite(state: publicationState, to: self.myDeviceFileURL)
 
                         // Checkpoint only the inputs consumed and the transaction just published.
                         publishedFingerprint = try self.fingerprint(remoteDigest: remoteDigest, excludeSensitive: excludeSensitive, in: db)
@@ -321,6 +374,12 @@ public actor CloudDriveSyncWorker {
             try databaseManager.removeUnreferencedBlobs(obsoleteBlobs)
             lastFingerprint = publishedFingerprint
             return (changed, .idle)
+        } catch BlobReadError.missing {
+            try? databaseManager.removeUnreferencedBlobs(rollbackBlobs)
+            return (false, .syncing)
+        } catch BlobReadError.pending {
+            try? databaseManager.removeUnreferencedBlobs(rollbackBlobs)
+            return (false, .syncing)
         } catch is CancellationError {
             try? databaseManager.removeUnreferencedBlobs(rollbackBlobs)
             return (false, .idle)
@@ -330,13 +389,136 @@ public actor CloudDriveSyncWorker {
         }
     }
 
-    private func atomicWrite(data: Data, to destinationURL: URL) throws {
+    private enum BlobReadError: Error { case pending, missing, invalid }
+
+    private let stagingURL = FileManager.default.temporaryDirectory.appendingPathComponent("ConCopy-sync-" + UUID().uuidString, isDirectory: true)
+
+    private var cloudBlobsURL: URL { syncDirectoryURL.appendingPathComponent("blobs-v3", isDirectory: true) }
+
+    /// Streaming avoids retaining or mapping every legacy archive while fingerprinting.
+    private static func fileDigest(_ url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hash = SHA256()
+        while true {
+            let count = try autoreleasepool { () -> Int in
+                let chunk = try handle.read(upToCount: 1024 * 1024) ?? Data()
+                hash.update(data: chunk)
+                return chunk.count
+            }
+            if count == 0 { break }
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func externalPayload(uti: String, data: Data) throws -> BackupPayloadItem {
+        let hash = CapturedClip.hash(data)
+        let filename = hash + ".blob"
+        let url = cloudBlobsURL.appendingPathComponent(filename)
+        if try isDownloadPending(url) { throw BlobReadError.pending }
+        let storage = BlobStorageManager(baseDirectoryURL: cloudBlobsURL)
+        _ = try storage.storeBlob(data: data)
+        var item = BackupPayloadItem(utiType: uti, base64Data: "", byteSize: data.count,
+            sha256: hash, blobFilename: filename)
+        item.resolvedBlobURL = url
+        return item
+    }
+
+    private func localPayload(uti: String, data: Data) throws -> BackupPayloadItem {
+        let hash = CapturedClip.hash(data)
+        let filename = hash + ".blob"
+        let local = databaseManager.blobStorage.baseDirectoryURL.appendingPathComponent(filename)
+        let url: URL
+        if FileManager.default.fileExists(atPath: local.path) {
+            url = local
+        } else {
+            let storage = BlobStorageManager(baseDirectoryURL: stagingURL)
+            _ = try storage.storeBlob(data: data)
+            url = stagingURL.appendingPathComponent(filename)
+        }
+        var item = BackupPayloadItem(utiType: uti, base64Data: "", byteSize: data.count,
+            sha256: hash, blobFilename: filename)
+        item.resolvedBlobURL = url
+        return item
+    }
+
+    private func resolve(_ state: CloudSyncState) throws -> CloudSyncState {
+        var result = state
+        for (id, payloads) in state.payloads {
+            result.payloads[id] = try payloads.map { payload in
+                guard let filename = payload.blobFilename else {
+                    guard state.version < 3 else { throw BlobReadError.invalid }
+                    return payload
+                }
+                guard let hash = payload.sha256, hash.count == 64,
+                    hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                    filename == hash + ".blob", payload.base64Data.isEmpty, payload.byteSize >= 0
+                else { throw BlobReadError.invalid }
+                let url = cloudBlobsURL.appendingPathComponent(filename)
+                if try isDownloadPending(url) { throw BlobReadError.pending }
+                guard FileManager.default.fileExists(atPath: url.path) else { throw BlobReadError.missing }
+                guard try Self.fileDigest(url) == hash,
+                    (try url.resourceValues(forKeys: [.fileSizeKey])).fileSize == payload.byteSize
+                else { throw BlobReadError.invalid }
+                var item = payload
+                item.resolvedBlobURL = url
+                return item
+            }
+        }
+        return result
+    }
+
+    /// Legacy files remain untouched. A content-addressed checkpoint avoids decoding their
+    /// inline base64 again, even after restarting the application.
+    private func readState(at url: URL, digest: String) throws -> CloudSyncState {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let cache = syncDirectoryURL.appendingPathComponent("migration-v3", isDirectory: true)
+            .appendingPathComponent(digest + ".json")
+        let isModern = url.deletingLastPathComponent() == devicesDirectoryURL
+        if !isModern, FileManager.default.fileExists(atPath: cache.path) {
+            // Corrupt checkpoints can be regenerated from the untouched original.
+            if let cached = try? decoder.decode(CloudSyncState.self, from: Data(contentsOf: cache)) {
+                do { return try resolve(cached) }
+                catch BlobReadError.invalid { /* Rebuild from the legacy source below. */ }
+                catch BlobReadError.missing { /* Restore missing bytes from the original. */ }
+            }
+        }
+        var state = try autoreleasepool {
+            try decoder.decode(CloudSyncState.self, from: Data(contentsOf: url, options: .mappedIfSafe))
+        }
+        if isModern || state.version == 3 { return try resolve(state) }
+        for (id, payloads) in state.payloads {
+            state.payloads[id] = try autoreleasepool {
+                let bytes = try ArchiveManager.validatedRepresentations(payloads)
+                return try payloads.map { payload in
+                    guard let data = bytes[payload.utiType] else { throw BlobReadError.invalid }
+                    return try externalPayload(uti: payload.utiType, data: data)
+                }
+            }
+        }
+        state.version = 3
+        try atomicWrite(state: state, to: cache)
+        return state
+    }
+
+    private func atomicWrite(state: CloudSyncState, to destinationURL: URL) throws {
         let parentDir = destinationURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
-        if (try? Data(contentsOf: destinationURL)) == data { return }
         let tempURL = parentDir.appendingPathComponent(".\(destinationURL.lastPathComponent).tmp.\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempURL) }
-        try data.write(to: tempURL)
+        guard FileManager.default.createFile(atPath: tempURL.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let handle = try FileHandle(forWritingTo: tempURL)
+        do {
+            try state.writeJSON { try handle.write(contentsOf: $0) }
+            try handle.close()
+        } catch {
+            try? handle.close()
+            throw error
+        }
+        if FileManager.default.contentsEqual(atPath: destinationURL.path, andPath: tempURL.path) { return }
         if FileManager.default.fileExists(atPath: destinationURL.path) {
             _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: tempURL)
         } else {
@@ -394,7 +576,9 @@ public actor CloudDriveSyncWorker {
     }
 
     private func snapshot(_ db: Database) throws -> CloudSyncState {
-        let archive = try databaseManager.makeArchive(in: db)
+        let archive = try databaseManager.makeArchive(in: db, transformPayload: { uti, data in
+            try self.localPayload(uti: uti, data: data)
+        })
         let eligibleClips = archive.clips
 
         var state = CloudSyncState(
@@ -454,12 +638,17 @@ public actor CloudDriveSyncWorker {
         func revision(_ state: CloudSyncState, _ kind: String, _ id: UUID, _ fallback: Date) -> Date {
             state.revisions[CloudSyncState.key(kind, id)] ?? fallback
         }
-        func wins<T: Encodable>(_ incoming: T, _ current: T, _ incomingDate: Date, _ currentDate: Date) throws -> Bool {
+        func wins<T: Encodable & Equatable>(_ incoming: T, _ current: T, _ incomingDate: Date, _ currentDate: Date) throws -> Bool {
             if incomingDate != currentDate { return incomingDate > currentDate }
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            encoder.outputFormatting = [.sortedKeys]
-            return try encoder.encode(incoming).lexicographicallyPrecedes(encoder.encode(current))
+            // Equal revisions are routine across device snapshots. Comparing values avoids
+            // serializing identical image base64 strings twice for every peer on every merge.
+            guard incoming != current else { return false }
+            return try autoreleasepool {
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                encoder.outputFormatting = [.sortedKeys]
+                return try encoder.encode(incoming).lexicographicallyPrecedes(encoder.encode(current))
+            }
         }
         var clips: [UUID: ClipRecord] = [:]
         var lists: [UUID: ClipListRecord] = [:]
@@ -496,46 +685,48 @@ public actor CloudDriveSyncWorker {
         }
         for state in [local, remote] {
             for var clip in state.clips {
-                let originalID = clip.id
-                let originalKey = CloudSyncState.id(originalID)
-                let key = try canonical(originalKey)
-                guard let id = UUID(uuidString: key) else { throw ArchiveError.invalidPayload("clip identity") }
-                let date = revision(state, "clip", originalID, clip.updatedAt)
-                clip.id = id
-                firstCapture[id] = min(firstCapture[id] ?? clip.createdAt, clip.createdAt)
-                lastActivity[id] = max(lastActivity[id] ?? clip.updatedAt, clip.updatedAt)
-                var fields: [ClipMetadataField: VersionedClipMetadata] = [:]
-                for field in ClipMetadataField.allCases {
-                    let value = field.value(in: clip)
-                    let stamp = state.metadataRevisions[originalKey]?[field.rawValue]
-                        ?? (value.isDefault ? .distantPast : date)
-                    fields[field] = VersionedClipMetadata(value: value, modifiedAt: stamp)
+                try autoreleasepool {
+                    let originalID = clip.id
+                    let originalKey = CloudSyncState.id(originalID)
+                    let key = try canonical(originalKey)
+                    guard let id = UUID(uuidString: key) else { throw ArchiveError.invalidPayload("clip identity") }
+                    let date = revision(state, "clip", originalID, clip.updatedAt)
+                    clip.id = id
+                    firstCapture[id] = min(firstCapture[id] ?? clip.createdAt, clip.createdAt)
+                    lastActivity[id] = max(lastActivity[id] ?? clip.updatedAt, clip.updatedAt)
+                    var fields: [ClipMetadataField: VersionedClipMetadata] = [:]
+                    for field in ClipMetadataField.allCases {
+                        let value = field.value(in: clip)
+                        let stamp = state.metadataRevisions[originalKey]?[field.rawValue]
+                            ?? (value.isDefault ? .distantPast : date)
+                        fields[field] = VersionedClipMetadata(value: value, modifiedAt: stamp)
+                    }
+                    combineMetadata(fields, into: id)
+                    var components = state.usage[originalKey] ?? [:]
+                    let known = try count(components)
+                    if clip.pasteCount > known {
+                        components["legacy:" + originalKey, default: 0] += clip.pasteCount - known
+                    }
+                    merged.usage[key] = (merged.usage[key] ?? [:]).merging(components, uniquingKeysWith: max)
+                    var payloads = state.payloads[originalKey] ?? []
+                    if payloads.isEmpty, let text = clip.plainText {
+                        payloads = [
+                            BackupPayloadItem(
+                                utiType: "public.utf8-plain-text", base64Data: Data(text.utf8).base64EncodedString(),
+                                byteSize: text.utf8.count)
+                        ]
+                    }
+                    let representations = try ArchiveManager.validatedRepresentations(payloads)
+                    clip.contentHash = CapturedClip(plainText: clip.plainText, primaryType: clip.primaryType,
+                        representations: representations).migratedContentHash(fallback: clip.contentHash)
+                    if let existing = clips[id],
+                        !(try wins(clipValue(clip, payloads), clipValue(existing, merged.payloads[key] ?? []),
+                            date, clipVersions[id] ?? .distantPast)) { return }
+                    clips[id] = clip
+                    clipVersions[id] = date
+                    merged.revisions[CloudSyncState.key("clip", id)] = date
+                    merged.payloads[key] = payloads
                 }
-                combineMetadata(fields, into: id)
-                var components = state.usage[originalKey] ?? [:]
-                let known = try count(components)
-                if clip.pasteCount > known {
-                    components["legacy:" + originalKey, default: 0] += clip.pasteCount - known
-                }
-                merged.usage[key] = (merged.usage[key] ?? [:]).merging(components, uniquingKeysWith: max)
-                var payloads = state.payloads[originalKey] ?? []
-                if payloads.isEmpty, let text = clip.plainText {
-                    payloads = [
-                        BackupPayloadItem(
-                            utiType: "public.utf8-plain-text", base64Data: Data(text.utf8).base64EncodedString(),
-                            byteSize: text.utf8.count)
-                    ]
-                }
-                let representations = try ArchiveManager.validatedRepresentations(payloads)
-                clip.contentHash = CapturedClip(plainText: clip.plainText, primaryType: clip.primaryType,
-                    representations: representations).migratedContentHash(fallback: clip.contentHash)
-                if let existing = clips[id],
-                    !(try wins(clipValue(clip, payloads), clipValue(existing, merged.payloads[key] ?? []),
-                        date, clipVersions[id] ?? .distantPast)) { continue }
-                clips[id] = clip
-                clipVersions[id] = date
-                merged.revisions[CloudSyncState.key("clip", id)] = date
-                merged.payloads[key] = payloads
             }
             for list in state.lists {
                 let date = revision(state, "list", list.id, list.createdAt)
@@ -684,24 +875,26 @@ public actor CloudDriveSyncWorker {
             changed = true
         }
         for clip in state.clips {
-            let previous = try ClipRecord.filter(Column("id") == CloudSyncState.id(clip.id)).fetchOne(db)
-            if previous != clip {
-                try clip.save(db)
-                changed = true
-            }
-            let representations = try ArchiveManager.validatedRepresentations(
-                state.payloads[CloudSyncState.id(clip.id)] ?? [])
-            let currentPayloads = try ClipPayloadRecord.filter(Column("clipId") == CloudSyncState.id(clip.id)).fetchAll(
-                db)
-            var current: [String: Data] = [:]
-            for payload in currentPayloads {
-                current[payload.utiType] = try databaseManager.loadPayloadData(for: payload)
-            }
-            if current != representations {
-                rollbackBlobs += representations.values.filter { $0.count > 4096 }.map { CapturedClip.hash($0) + ".blob" }
-                obsoleteBlobs += try databaseManager.replacePayloads(
-                    clipId: clip.id, representations: representations, db: db)
-                changed = true
+            try autoreleasepool {
+                let previous = try ClipRecord.filter(Column("id") == CloudSyncState.id(clip.id)).fetchOne(db)
+                if previous != clip {
+                    try clip.save(db)
+                    changed = true
+                }
+                let representations = try ArchiveManager.validatedRepresentations(
+                    state.payloads[CloudSyncState.id(clip.id)] ?? [])
+                let currentPayloads = try ClipPayloadRecord.filter(Column("clipId") == CloudSyncState.id(clip.id)).fetchAll(
+                    db)
+                var current: [String: Data] = [:]
+                for payload in currentPayloads {
+                    current[payload.utiType] = try databaseManager.loadPayloadData(for: payload)
+                }
+                if current != representations {
+                    rollbackBlobs += representations.values.filter { $0.count > 4096 }.map { CapturedClip.hash($0) + ".blob" }
+                    obsoleteBlobs += try databaseManager.replacePayloads(
+                        clipId: clip.id, representations: representations, db: db)
+                    changed = true
+                }
             }
         }
         let listIDs = Set(state.lists.map(\.id))

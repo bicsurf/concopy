@@ -125,6 +125,7 @@ final class Phase3ReliabilityAndChaosTests: XCTestCase {
 
         // 2. Inject chaos into devices directory and sync root
         let devicesDir = syncFolder.appendingPathComponent("devices")
+        try FileManager.default.createDirectory(at: devicesDir, withIntermediateDirectories: true)
         let corruptedFile = devicesDir.appendingPathComponent("corrupted.json")
         try Data("{\"partial\": true, ".utf8).write(to: corruptedFile)
 

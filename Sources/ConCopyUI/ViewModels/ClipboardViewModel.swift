@@ -30,6 +30,8 @@ public final class ClipboardViewModel: ObservableObject {
         let extendSelection: Bool
     }
     private var pendingSelectionMoves: [SelectionMove] = []
+    private var closedPanelSelectionId: UUID?
+    private var pendingPanelSelectionId: UUID?
     private var pendingMoveToList = false
     private var listLoadTask: Task<Void, Never>?
     private var snippetLoadTask: Task<Void, Never>?
@@ -322,6 +324,7 @@ public final class ClipboardViewModel: ObservableObject {
 
         searchCoordinator.executeSearch(
             databaseManager: databaseManager,
+            revealingClipId: pendingPanelSelectionId,
             onSuccess: { [weak self] fetched, hasMore, _ in
                 guard let self, self.loadVersion == version else { return }
                 let previousSelection = self.isQuickLookVisible ? self.quickLookClip?.id : self.selectedClipId
@@ -338,7 +341,11 @@ public final class ClipboardViewModel: ObservableObject {
 
                 self.lastTopClipId = fetched.first?.id
                 self.lastTopClipUpdatedAt = fetched.first?.updatedAt
-                if isNewTop && !self.isQuickLookVisible && !self.isSelectionMode && self.pendingSelectionMoves.isEmpty {
+                if let restoredId = self.pendingPanelSelectionId,
+                    let index = fetched.firstIndex(where: { $0.id == restoredId }) {
+                    self.selectedIndex = index
+                    self.scrollTargetSelectionTrigger = UUID()
+                } else if isNewTop && !self.isQuickLookVisible && !self.isSelectionMode && self.pendingSelectionMoves.isEmpty {
                     self.selectedIndex = 0
                     self.selectionManager.selectedIndex = 0
                     self.selectionManager.resetAnchor()
@@ -351,6 +358,7 @@ public final class ClipboardViewModel: ObservableObject {
                     self.selectedIndex = idx
                     self.selectionManager.selectedIndex = idx
                 }
+                self.pendingPanelSelectionId = nil
                 self.isLoadingClips = false
                 let moves = self.pendingSelectionMoves
                 self.pendingSelectionMoves.removeAll()
@@ -393,12 +401,14 @@ public final class ClipboardViewModel: ObservableObject {
     }
 
     public func prepareForPanelOpen() {
-        if !searchQuery.isEmpty {
-            searchQuery = ""
-        }
+        pendingPanelSelectionId = closedPanelSelectionId ?? selectedClipId
+        closedPanelSelectionId = nil
         checkAccessibilityPermissions()
         loadClips()
-        selectMostRecentClip()
+    }
+
+    public func prepareForPanelClose() {
+        closedPanelSelectionId = pendingPanelSelectionId ?? selectedClipId
     }
 
     public func selectAllClips() {
@@ -1337,7 +1347,7 @@ public final class ClipboardViewModel: ObservableObject {
                             source, 0,
                             [
                                 kCGImageSourceCreateThumbnailFromImageAlways: true,
-                                kCGImageSourceThumbnailMaxPixelSize: 96,
+                                kCGImageSourceThumbnailMaxPixelSize: 640,
                                 kCGImageSourceCreateThumbnailWithTransform: true,
                             ] as CFDictionary)
                     else { return nil }

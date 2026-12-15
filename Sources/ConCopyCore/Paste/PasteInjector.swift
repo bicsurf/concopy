@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import UniformTypeIdentifiers
 
 public protocol CGEventPosting: Sendable {
     func isProcessTrusted() -> Bool
@@ -120,9 +121,12 @@ public struct PasteInjector: Sendable {
             pasteboard.writeObjects(FileURLRepresentation.urls(in: representations).map { $0 as NSURL })
         } else {
             for (uti, data) in representations where uti != FileURLRepresentation.multipleURLsUTI {
+                // OCR text is searchable metadata; offering it alongside an image can make
+                // the receiving application paste text instead of the image.
+                if clip.primaryType == .image, UTType(uti)?.conforms(to: .text) == true { continue }
                 pasteboard.setData(data, forType: NSPasteboard.PasteboardType(uti))
             }
-            if let text = clip.plainText, pasteboard.string(forType: .string) == nil {
+            if clip.primaryType != .image, let text = clip.plainText, pasteboard.string(forType: .string) == nil {
                 pasteboard.setString(text, forType: .string)
             }
         }
@@ -166,7 +170,7 @@ public struct PasteInjector: Sendable {
         guard pasteboard.changeCount == originalChangeCount else { throw CocoaError(.userCancelled) }
         writePrepared(
             clip: clip, representations: prepared, pasteboard: pasteboard,
-            forcePlainText: false)
+            forcePlainText: forcePlainText, transformation: transformation)
         if countUsage { return await recordUsageIfPossible([clip], databaseManager) }
         return true
     }

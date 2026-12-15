@@ -36,6 +36,7 @@ public final class SearchCoordinator: ObservableObject {
 
     public func executeSearch(
         databaseManager: DatabaseManager,
+        revealingClipId: UUID? = nil,
         onSuccess: @escaping @MainActor ([ClipRecord], Bool, UInt64) -> Void,
         onFailure: @escaping @MainActor (Error, UInt64) -> Void
     ) {
@@ -54,20 +55,37 @@ public final class SearchCoordinator: ObservableObject {
                 if !query.isEmpty {
                     try await Task.sleep(nanoseconds: 40_000_000)
                 }
-                let result = try await Task.detached(priority: .userInitiated) {
-                    try databaseManager.searchClips(
-                        query: query,
-                        listId: listID,
-                        primaryTypes: typeFilter.matchingPrimaryTypes,
-                        favoritesOnly: favorites,
-                        sortMode: mode,
-                        limit: limit + 1
-                    )
-                }.value
+                let queryTask = Task.detached(priority: .userInitiated) {
+                    var loadedLimit = max(1, limit)
+                    while true {
+                        try Task.checkCancellation()
+                        let result = try databaseManager.searchClips(
+                            query: query,
+                            listId: listID,
+                            primaryTypes: typeFilter.matchingPrimaryTypes,
+                            favoritesOnly: favorites,
+                            sortMode: mode,
+                            limit: loadedLimit + 1
+                        )
+                        // A hidden-panel acquisition can push the saved selection onto another page.
+                        guard let revealingClipId,
+                            !result.prefix(loadedLimit).contains(where: { $0.id == revealingClipId }),
+                            result.count > loadedLimit else {
+                            return (result, loadedLimit)
+                        }
+                        loadedLimit *= 2
+                    }
+                }
+                let (result, loadedLimit) = try await withTaskCancellationHandler {
+                    try await queryTask.value
+                } onCancel: {
+                    queryTask.cancel()
+                }
 
                 guard !Task.isCancelled, let self, self.currentSearchVersion == version else { return }
-                let fetched = Array(result.prefix(limit))
-                let hasMore = result.count > limit
+                self.visibleLimit = loadedLimit
+                let fetched = Array(result.prefix(loadedLimit))
+                let hasMore = result.count > loadedLimit
                 onSuccess(fetched, hasMore, version)
             } catch {
                 guard !Task.isCancelled, let self, self.currentSearchVersion == version else { return }

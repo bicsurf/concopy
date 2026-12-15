@@ -117,7 +117,7 @@ final class CloudDriveSyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(resA.status, CloudSyncStatus.idle)
 
         // Verify Device A wrote to devices/device-A.json
-        let devAFile = syncFolder.appendingPathComponent("devices").appendingPathComponent("\(devAId).json")
+        let devAFile = syncFolder.appendingPathComponent("devices-v3").appendingPathComponent("\(devAId).json")
         XCTAssertTrue(FileManager.default.fileExists(atPath: devAFile.path))
 
         // Device B syncs and should converge (ingest clip from Device A)
@@ -129,7 +129,7 @@ final class CloudDriveSyncCoordinatorTests: XCTestCase {
         XCTAssertEqual(clipsInB.first?.plainText, "From Device A")
 
         // Verify Device B wrote its own file to devices/device-B.json
-        let devBFile = syncFolder.appendingPathComponent("devices").appendingPathComponent("\(devBId).json")
+        let devBFile = syncFolder.appendingPathComponent("devices-v3").appendingPathComponent("\(devBId).json")
         XCTAssertTrue(FileManager.default.fileExists(atPath: devBFile.path))
     }
 
@@ -169,7 +169,7 @@ final class CloudDriveSyncCoordinatorTests: XCTestCase {
         let res = await worker.performSync(force: true)
         XCTAssertEqual(res.status, CloudSyncStatus.idle)
 
-        let devFile = syncFolder.appendingPathComponent("devices").appendingPathComponent("device-sensitive-test.json")
+        let devFile = syncFolder.appendingPathComponent("devices-v3").appendingPathComponent("device-sensitive-test.json")
         let data = try Data(contentsOf: devFile)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601

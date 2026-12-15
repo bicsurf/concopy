@@ -1,17 +1,30 @@
 import Foundation
 import GRDB
 
-public struct BackupPayloadItem: Codable, Sendable {
+public struct BackupPayloadItem: Codable, Sendable, Equatable {
     public let utiType: String
     public let base64Data: String
     public let byteSize: Int
     public let sha256: String?
+    public let blobFilename: String?
+    internal var resolvedBlobURL: URL? = nil
 
-    public init(utiType: String, base64Data: String, byteSize: Int, sha256: String? = nil) {
+    private enum CodingKeys: String, CodingKey {
+        case utiType, base64Data, byteSize, sha256, blobFilename
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.utiType == rhs.utiType && lhs.base64Data == rhs.base64Data
+            && lhs.byteSize == rhs.byteSize && lhs.sha256 == rhs.sha256
+            && lhs.blobFilename == rhs.blobFilename
+    }
+
+    public init(utiType: String, base64Data: String, byteSize: Int, sha256: String? = nil, blobFilename: String? = nil) {
         self.utiType = utiType
         self.base64Data = base64Data
         self.byteSize = byteSize
         self.sha256 = sha256
+        self.blobFilename = blobFilename
     }
 }
 
@@ -323,7 +336,14 @@ public struct ArchiveManager: Sendable {
     internal static func validatedRepresentations(_ payloads: [BackupPayloadItem]) throws -> [String: Data] {
         var result: [String: Data] = [:]
         for payload in payloads {
-            guard let data = Data(base64Encoded: payload.base64Data), data.count == payload.byteSize,
+            let bytes: Data?
+            if payload.blobFilename != nil {
+                // Only the sync resolver may bind an authenticated, strictly validated file URL.
+                bytes = try payload.resolvedBlobURL.map { try Data(contentsOf: $0, options: .mappedIfSafe) }
+            } else {
+                bytes = Data(base64Encoded: payload.base64Data)
+            }
+            guard let data = bytes, data.count == payload.byteSize,
                 payload.sha256.map({ CapturedClip.hash(data) == $0 }) ?? true,
                 result[payload.utiType] == nil
             else { throw ArchiveError.invalidPayload(payload.utiType) }
@@ -345,7 +365,9 @@ extension BackupClipItem {
 
 extension DatabaseManager {
     /// The writer also protects physical blob lifetime; a SQL reader snapshot alone cannot do that.
-    internal func makeArchive(in database: Database? = nil, willReadPayloads: (() -> Void)? = nil) throws -> ConCopyArchive {
+    internal func makeArchive(in database: Database? = nil, willReadPayloads: (() -> Void)? = nil,
+        transformPayload: ((String, Data) throws -> BackupPayloadItem)? = nil
+    ) throws -> ConCopyArchive {
         func snapshot(_ db: Database) throws -> ConCopyArchive {
             let lists = try ClipListRecord.fetchAll(db)
             let snippets = try SnippetRecord.fetchAll(db)
@@ -358,6 +380,7 @@ extension DatabaseManager {
                         .fetchAll(db)
                     let backupPayloads = try payloads.map { payload -> BackupPayloadItem in
                         let data = try loadPayloadData(for: payload)
+                        if let transformPayload { return try transformPayload(payload.utiType, data) }
                         return BackupPayloadItem(
                             utiType: payload.utiType, base64Data: data.base64EncodedString(),
                             byteSize: data.count, sha256: CapturedClip.hash(data))
