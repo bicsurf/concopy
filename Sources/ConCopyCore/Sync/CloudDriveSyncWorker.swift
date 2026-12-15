@@ -293,8 +293,9 @@ public actor CloudDriveSyncWorker {
                                 try Self.merge(remote, self.readState(at: inputURL, digest: digest))
                             }
                             for conflict in NSFileVersion.unresolvedConflictVersionsOfItem(at: inputURL) ?? [] {
+                                let conflictURL = conflict.url
                                 remote = try autoreleasepool {
-                                    try Self.merge(remote, self.readState(at: conflict.url, digest: Self.fileDigest(conflict.url)))
+                                    try Self.merge(remote, self.readState(at: conflictURL, digest: Self.fileDigest(conflictURL)))
                                 }
                             }
                         } catch {
@@ -856,7 +857,9 @@ public actor CloudDriveSyncWorker {
         return merged
     }
 
-    private func apply(_ state: CloudSyncState, in db: Database, obsoleteBlobs: inout [String], rollbackBlobs: inout [String]) throws -> Bool {
+    // Keep GRDB's transaction-bound connection in the synchronous caller's isolation domain.
+    // This operation uses only the Sendable database manager and its explicit arguments.
+    private nonisolated func apply(_ state: CloudSyncState, in db: Database, obsoleteBlobs: inout [String], rollbackBlobs: inout [String]) throws -> Bool {
         let beforeClips = try ClipRecord.fetchAll(db)
         let beforeLists = try ClipListRecord.fetchAll(db)
         let beforeSnippets = try SnippetRecord.fetchAll(db)
